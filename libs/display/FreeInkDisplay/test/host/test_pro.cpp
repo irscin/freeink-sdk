@@ -8,6 +8,7 @@
 #define private public
 #include "FreeInkDisplay.h"
 #include "src/driver/Ssd1677Driver.h"
+#include "src/lut/Ssd1677Luts.h"
 #include "src/driver/Uc8179Driver.h"
 #include "src/driver/Uc8279X4Driver.h"
 #undef private
@@ -20,6 +21,14 @@ static uint8_t lastRegister(const EpdBus& bus, uint8_t command) {
     if (i->command == command && !i->bytes.empty()) return i->bytes[0];
   assert(false);
   return 0;
+}
+
+static const Bytes& lastPlane(const EpdBus& bus, uint8_t command) {
+  for (auto i = bus.writes.rbegin(); i != bus.writes.rend(); ++i)
+    if (i->command == command) return i->bytes;
+  assert(false);
+  static const Bytes empty;
+  return empty;
 }
 
 static Bytes frame(unsigned seed) {
@@ -86,6 +95,27 @@ static void testSsd() {
     d.display(bus,b.data(),nullptr,RefreshMode::Fast,false);
     assert(lastRegister(bus,0x22)==0xfc);
   }
+  // The first-paint-after-boot/wake promotion must survive turnOff. A caller that powers
+  // the panel down on every refresh (CrossPoint's sunlight fading fix) otherwise never
+  // consumes the one-shot, and its differential FAST cannot clear the sleep screen.
+  {
+    EpdBus bus;
+    Ssd1677Driver d;
+    d.begin(bus);
+    // The activation value is not the LAST 0x22 write here: 0xfc does not self-power-off,
+    // so the driver follows it with the separate 0x22=0x03 power-down sequence.
+    const auto activated = [&bus](uint8_t seq) {
+      for (const auto& w : bus.writes)
+        if (w.command == 0x22 && !w.bytes.empty() && w.bytes[0] == seq) return true;
+      return false;
+    };
+    bus.clear();
+    d.display(bus,b.data(),nullptr,RefreshMode::Fast,true);
+    assert(activated(0xd7) && !activated(0xfc));
+    bus.clear();
+    d.display(bus,b.data(),nullptr,RefreshMode::Fast,true);
+    assert(activated(0xfc) && !activated(0xd7));
+  }
   EpdBus bus;
   Ssd1677Driver d;
   d.begin(bus);
@@ -97,6 +127,35 @@ static void testSsd() {
   bus.clear();
   d.displayGray(bus,b.data(),true,nullptr,false);
   assert(lastRegister(bus,0x22)==0xcf && !d._isScreenOn);
+}
+
+// A window after a deferred refresh with no host baseline (the reader sheet, then the scrollbar
+// hiding): on the X4 Pro the 0xFC waveform runs across the whole panel, and with only the window's
+// bytes in the BW plane the sheet left the glass (23/10/2026). The whole frame goes in instead.
+static void testSsdWindowAfterNoBaselineAsync() {
+  const auto page=frame(41), sheet=frame(42);
+  EpdBus bus;
+  Ssd1677Driver d;
+  d.begin(bus);
+  d.display(bus,page.data(),nullptr,RefreshMode::Half,false);  // first paint, baseline seeded
+  d.displayStart(bus,sheet.data(),nullptr,RefreshMode::Fast,false);
+  d.displayFinish(bus,sheet.data());
+  bus.clear();
+  d.displayWindow(bus,sheet.data(),nullptr,0,0,8,16,false);
+  bool fullPlaneBeforeRefresh=false;
+  for (const auto& w : bus.writes) {
+    if (w.command==0x20) break;  // master activation
+    if (w.command==0x24 && w.bytes.size()==sheet.size()) fullPlaneBeforeRefresh=true;
+  }
+  assert(fullPlaneBeforeRefresh);
+  // After a blocking refresh (resync done) a window stays a window: the jump-bar tick, the Home swap.
+  d.display(bus,sheet.data(),nullptr,RefreshMode::Fast,false);
+  bus.clear();
+  d.displayWindow(bus,sheet.data(),nullptr,0,0,8,16,false);
+  for (const auto& w : bus.writes) {
+    if (w.command==0x20) break;
+    assert(!(w.command==0x24 && w.bytes.size()==sheet.size()));
+  }
 }
 
 template<class Driver>
@@ -382,15 +441,108 @@ static void testUc8179GrayShadeSplit() {
     assert(light != bus.writes.end() && dark != bus.writes.end());
     assert(light->bytes.size() == 42 && dark->bytes.size() == 42);
     assert(light->bytes[0] == 0x20 && light->bytes[1] == 2 && light->bytes[2] == 2);
+    auto expected = light->bytes;
+    expected[2] = 1;
+    expected[3] = 2;
+    assert(dark->bytes == expected);
+    std::vector<size_t> pllWrites;
+    size_t refresh = bus.writes.size();
+    for (size_t i = 0; i < bus.writes.size(); ++i) {
+      if (bus.writes[i].command == 0x30 && bus.writes[i].bytes.size() == 1) pllWrites.push_back(i);
+      if (bus.writes[i].command == 0x12) refresh = i;
+    }
     if (mode == GrayscaleMode::Absolute) {
-      auto expected = light->bytes;
-      expected[2] = 1;
-      expected[3] = 2;
-      assert(dark->bytes == expected);
+      assert(pllWrites.size() == 2);
+      assert(bus.writes[pllWrites[0]].bytes[0] == 0x05 && bus.writes[pllWrites[1]].bytes[0] == 0x06);
+      assert(pllWrites[0] < refresh && refresh < pllWrites[1]);
     } else {
-      assert(dark->bytes == light->bytes);
+      assert(pllWrites.empty());
     }
   }
+  free(driver._grayBase);
+}
+
+template<class Driver>
+static void testDirectSleep() {
+  Driver driver;
+  FreeInkDisplay display(1, 2, 3, 4, 5, 6);
+  display._driver = &driver;
+  display.begin();
+  const auto bw = frame(11), lsb = frame(17), msb = frame(29);
+  std::memcpy(display.getFrameBuffer(), bw.data(), bw.size());
+  const auto activations = [&]() {
+    return std::count_if(display._bus.writes.begin(), display._bus.writes.end(),
+                         [](const auto& w) { return w.command == 0x12; });
+  };
+  assert(display.grayscaleCapabilities(GrayscaleMode::Direct).base == GrayscaleBase::Combined);
+  for (auto fallback : {FreeInkDisplay::HALF_REFRESH, FreeInkDisplay::FAST_REFRESH}) {
+    display._bus.clear();
+    assert(display.displayGrayscaleBase(GrayscaleMode::Direct, fallback));
+    assert(activations() == 0);
+    display.copyGrayscaleBuffers(lsb.data(), msb.data());
+    assert(activations() == 0);
+    display.displayGrayBuffer(false);
+    assert(activations() == 1);
+    display.cleanupGrayscaleBuffers(bw.data());
+    display.displayBuffer(FreeInkDisplay::FAST_REFRESH, false);
+    assert(activations() > 1);
+  }
+  display._bus.clear();
+  assert(display.displayGrayscaleBase(GrayscaleMode::Direct));
+  display.copyGrayscaleLsbBuffers(lsb.data());
+  display.displayGrayBuffer(false);
+  assert(activations() == 0);
+  display.deepSleep();
+  free(driver._grayBase);
+}
+
+static void testUc8279X4WaveformSelection() {
+  Uc8279X4Driver driver;
+  EpdBus bus;
+  driver.begin(bus);
+  const auto bw = frame(11);
+  Bytes lsb(48000, 0), msb(48000, 0);
+  const auto bank = [&]() {
+    std::vector<Bytes> rows(5);
+    for (const auto& w : bus.writes)
+      if (w.command >= 0x20 && w.command <= 0x24 && w.bytes.size() == 49) rows[w.command - 0x20] = w.bytes;
+    for (const auto& row : rows) assert(row.size() == 49);
+    return rows;
+  };
+  const auto render = [&](GrayscaleMode mode, uint8_t mask, bool factory) {
+    std::fill(msb.begin(), msb.end(), mask);
+    driver.beginGrayscale(bus, bw.data(), mode, RefreshMode::Half, false);
+    driver.copyGrayscaleLsb(bus, lsb.data());
+    driver.copyGrayscaleMsb(bus, msb.data());
+    bus.clear();
+    driver.displayGray(bus, bw.data(), false, nullptr, factory);
+    return bank();
+  };
+  const auto quality = render(GrayscaleMode::Direct, 0, false);
+  assert(quality[2] != quality[3]);
+  assert(render(GrayscaleMode::Absolute, 0, false) == quality);
+  for (uint8_t variant : {0x02, 0x68, 0x69}) {
+    BoardConfig::ACTIVE.displayControllerVariant = variant;
+    for (uint8_t mask : {0x00, 0x01, 0x03}) {
+      const auto text = render(GrayscaleMode::Overlay, mask, false);
+      assert(text != quality);
+      assert(text[2] == text[3]);
+      const uint8_t timing = variant == 0x02 ? 2 : 3;
+      for (unsigned t = 0; t < 5; ++t) {
+        Bytes expected = {1, 2, timing, 1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 1};
+        expected.resize(49, 0);
+        if (t == 1) expected[3] |= 0x40;
+        if (t == 2 || t == 3) expected[2] |= 0x80;
+        if (t == 4) expected[3] |= 0x80;
+        assert(text[t] == expected);
+      }
+    }
+    assert(render(GrayscaleMode::Overlay, 0x07, false) == quality);
+    assert(render(GrayscaleMode::Overlay, 0, true) == quality);
+    // An image pass must not leave the next sparse page on the quality bank.
+    assert(render(GrayscaleMode::Overlay, 0x01, false) != quality);
+  }
+  BoardConfig::ACTIVE.displayControllerVariant = 0x68;
   free(driver._grayBase);
 }
 
@@ -419,13 +571,97 @@ static void testStickyAbsolute() {
   display.releaseBuffers();
 }
 
-int main(int argc, char**) {
+static void testMetalio() {
+  BoardConfig::ACTIVE.board = BoardConfig::Board::MetalioEInk4;
+  auto& driver = static_cast<Ssd1677Driver&>(ssd1677Driver());
+  EpdBus bus;
+  driver.begin(bus);
+  assert(lastRegister(bus, 0x3C) == 0x01);
+  assert(driver.grayscaleCapabilities(GrayscaleMode::Absolute).supported());
+  assert(driver.grayscaleCapabilities().supported());
+  const auto bw = frame(42);
+  bus.clear();
+  // Cold FAST uses the demo's two-partial black pulse, never OTP D7. Both
+  // phases run the vendor B/W fast LUT (0xCC activation, no OTP 0xFC).
+  driver.display(bus, bw.data(), nullptr, RefreshMode::Fast, false);
+  assert(lastRegister(bus, 0x22) == 0xCC);
+  unsigned activations = 0;
+  std::vector<Bytes> oldPlanes;
+  for (const auto& w : bus.writes) {
+    if (w.command == 0x20) ++activations;
+    if (w.command == 0x26) oldPlanes.push_back(w.bytes);
+    if (w.command == 0x22) assert(w.bytes == Bytes({0xCC}));
+    if (w.command == 0x32) assert(w.bytes == Bytes(lut_fast_metalio, lut_fast_metalio + 105));
+    assert(w.command != 0x1A);
+  }
+  assert(activations == 2 && bus.waits == 2);
+  assert(oldPlanes.size() == 3);
+  assert(oldPlanes[0] == Bytes(bw.size(), 0xFF));
+  assert(oldPlanes[1] == Bytes(bw.size(), 0x00));
+  assert(oldPlanes[2] == bw);
+  assert(!driver._customLutActive);
+  bus.clear();
+  driver.display(bus, bw.data(), nullptr, RefreshMode::Fast, false);
+  assert(lastRegister(bus, 0x22) == 0xCC);
+  assert(lastRegister(bus, 0x18) == 0x80);
+  assert(lastRegister(bus, 0x3C) == 0x80);
+  assert(lastRegister(bus, 0x2C) == 0x10);
+  for (const auto& w : bus.writes) if (w.command == 0x21) assert(w.bytes == Bytes({0, 0}));
+  assert(driver._isScreenOn);
+  bus.clear();
+  driver.displayGray(bus, bw.data(), false, nullptr, false);
+  // X4 external-LUT AA path: LUT + voltage tail written, border parked at 0xC0,
+  // absolute 0xCC activation.
+  assert(lastRegister(bus, 0x22) == 0xCC);
+  assert(lastRegister(bus, 0x3C) == 0xC0);
+  bool lutWritten = false;
+  for (const auto& w : bus.writes) if (w.command == 0x32) lutWritten = true;
+  assert(lutWritten);
+  // Exit grayscale the way the facade does so the next FAST isn't promoted.
+  driver.cleanupGrayscaleBuffers(bus, bw.data());
+  bus.clear();
+  driver.displayStart(bus, bw.data(), bw.data(), RefreshMode::Fast, true);
+  assert(lastRegister(bus, 0x22) == 0xCF);  // LUT paint, then analog/clock off
+  driver.displayFinish(bus, bw.data());
+  assert(lastRegister(bus, 0x22) == 0xCF);
+  assert(!driver._isScreenOn);
+  // Deferred FAST must resync both planes from the frame retained by the facade.
+  assert(lastPlane(bus, 0x24) == bw && lastPlane(bus, 0x26) == bw);
+  bus.clear();
+  driver.displayStart(bus, bw.data(), nullptr, RefreshMode::Half, true);
+  assert(bus.waits == 1);  // black pulse done; target waveform still pending
+  unsigned pulses = 0;
+  for (const auto& w : bus.writes) if (w.command == 0x20) ++pulses;
+  assert(pulses == 2);
+  assert(lastPlane(bus, 0x26) == Bytes(bw.size(), 0));
+  driver.displayFinish(bus, bw.data());
+  assert(lastPlane(bus, 0x26) == bw && lastPlane(bus, 0x24) == bw);
+  assert(lastRegister(bus, 0x22) == 0xCF);
+  driver.deepSleep(bus);
+  assert(lastRegister(bus, 0x10) == 0x03);
+}
+
+#include "test_window.h"
+
+int main(int argc, char** argv) {
+  if (argc > 1 && std::strcmp(argv[1], "metalio") == 0) {
+    testMetalio();
+    std::puts("Metalio refresh, temperature, grayscale fallback and async power-down passed");
+    return 0;
+  }
   if (argc > 1) {
     testStickyAbsolute();
     std::puts("Sticky absolute capability, activation, power-down and B/W recovery passed");
     return 0;
   }
+  testWindowBw();
+#ifdef TENOR_PRESS_PROBE
+  testWindowScan();
+#endif
   testUc8179GrayShadeSplit();
+  testUc8279X4WaveformSelection();
+  testDirectSleep<Uc8179Driver>();
+  testDirectSleep<Uc8279X4Driver>();
   testUltraChipAbsolute<Uc8179Driver>(true, 0, false);
   for (uint8_t variant : {0x02, 0x68, 0x69}) {
     BoardConfig::ACTIVE.displayControllerVariant = variant;
@@ -436,6 +672,7 @@ int main(int argc, char**) {
   testStream<Uc8179Driver>(true,0);
   testStream<Uc8279X4Driver>(false,120);
   testSsd();
+  testSsdWindowAfterNoBaselineAsync();
   testAsyncFrame<Uc8179Driver>();
   testAsyncFrame<Uc8279X4Driver>();
   std::puts("Pro plane bytes, transaction counts, clean refreshes, power state and async frame ownership passed");

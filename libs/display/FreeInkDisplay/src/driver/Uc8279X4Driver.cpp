@@ -1,12 +1,9 @@
 #include "Uc8279X4Driver.h"
 
 #include <Arduino.h>
-
-#include <string.h>
-
-#include <esp_heap_caps.h>
-
 #include <BoardConfig.h>
+#include <esp_heap_caps.h>
+#include <string.h>
 
 #include "../lut/Uc8279X3Luts.h"
 
@@ -23,7 +20,38 @@
 #endif
 
 namespace freeink {
+#ifdef TENOR_PRESS_PROBE
+volatile uint8_t uc8279X4WindowScan = 1;
+#endif
 namespace {
+#ifdef TENOR_PRESS_PROBE
+struct WindowTrace;
+WindowTrace* windowTrace = nullptr;
+struct WindowTrace {
+  uint32_t dtm1 = 0, dtm2 = 0, drf = 0;
+  unsigned long busyMs = 0, refreshStart = 0;
+  WindowTrace(const char* kind, uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
+    windowTrace = this;
+    Serial.printf("WINDOW_BEGIN kind=%s x=%u y=%u w=%u h=%u free=%u largest=%u\n", kind, x, y, w, h,
+                  unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                  unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
+  }
+  ~WindowTrace() {
+    Serial.printf("WINDOW_BYTES dtm1=%u dtm2=%u DRF=%u busy_ms=%lu\n", unsigned(dtm1), unsigned(dtm2),
+                  unsigned(drf), busyMs);
+    Serial.printf("WINDOW_END free=%u largest=%u\n",
+                  unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                  unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
+    windowTrace = nullptr;
+  }
+};
+void traceWindowPlane(uint8_t command, uint32_t bytes) {
+  if (!windowTrace) return;
+  if (command == 0x10) windowTrace->dtm1 += bytes;
+  if (command == 0x13) windowTrace->dtm2 += bytes;
+  Serial.printf("WINDOW_PLANE command=%02x bytes=%u\n", command, unsigned(bytes));
+}
+#endif
 // UC8279 (800x480 X4 Pro variant) command set - UC81xx KW family, per the vendor
 // X4 Pro display hardware reference.
 constexpr uint8_t CMD_PANEL_SETTING = 0x00;       // PSR
@@ -45,25 +73,19 @@ constexpr uint8_t CMD_CCSET = 0xE0;               // CCSET (cascade/output enabl
 constexpr uint8_t CMD_GATE_SCAN = 0xE1;           // gate-scan selection
 constexpr uint8_t CMD_TSSET = 0xE5;               // TSSET (forced temperature)
 
-// External AA grayscale waveforms (`xtfAa`), 5 x 49 data bytes, command sent
-// separately. Two byte sets exist, selected by the probed LUT_VER (VER byte2):
-// 0x02 and 0x68 differ only in the third/fourth frame-group bytes. With the AA
-// CDI (0x97, DDX=1) the old/new transition tables map WW->0x21, BW->0x22,
-// WB->0x23, BB->0x24; BW/WB carry the dark-gray channel. Only the first 14
-// bytes are non-zero; aggregate init zero-fills the rest.
 constexpr uint8_t GRAY_LUT_LEN = 49;
 struct GrayLut {
   uint8_t cmd;
   uint8_t data[GRAY_LUT_LEN];
 };
-const GrayLut kXtfAa02[5] = {
+constexpr GrayLut kXtfAa02[5] = {
     {0x20, {0x01, 0x02, 0x02, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01}},  // VCOM
     {0x21, {0x01, 0x02, 0x02, 0x41, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01}},  // WW
     {0x22, {0x01, 0x02, 0x82, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01}},  // BW (dark gray)
     {0x23, {0x01, 0x02, 0x82, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01}},  // WB (dark gray)
     {0x24, {0x01, 0x02, 0x02, 0x81, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01}},  // BB
 };
-const GrayLut kXtfAa68[5] = {
+constexpr GrayLut kXtfAa68[5] = {
     {0x20, {0x01, 0x02, 0x03, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01}},  // VCOM
     {0x21, {0x01, 0x02, 0x03, 0x41, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01}},  // WW
     {0x22, {0x01, 0x02, 0x83, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01}},  // BW (dark gray)
@@ -86,14 +108,18 @@ const uint8_t kXtfPreBwMid[5][PREBW_LUT_LEN + 1] = {
 };
 
 const GrayLut* selectAaLuts() {
-  // LUT_VER stored by the boot probe. 0x02 has its own table; 0x68 is the newer
-  // set. Reserved 0x69 (and anything unknown) falls back to the 0x68 bytes -
-  // the reference defines no AA waveform for it, and its init/built-in paths
-  // are identical.
-  return BoardConfig::ACTIVE.displayControllerVariant == 0x02 ? kXtfAa02 : kXtfAa68;
+  // LUT_VER stored by the boot probe. Stock's panel LUT registry (X4 Pro
+  // 260917 build, table @0x3c1adbd4 + hardcoded bank selects in its UC8279
+  // refresh) keys 0x02/0x03 to the QY bank and 0x68/0x69 to the ZHX bank; X4C
+  // V7.1.21 points BOE 4.28 D/E (0x41/0x42) at the ZHX bank as well. Anything
+  // else unknown keeps the existing fallback to the ZHX bytes. 0x67
+  // never reaches this: grayscaleCapabilities() reports unsupported for it
+  // (stock ships no external-LUT tables for that id).
+  const uint8_t v = BoardConfig::ACTIVE.displayControllerVariant;
+  return (v == 0x02 || v == 0x03) ? kXtfAa02 : kXtfAa68;
 }
 
-// Four-tone image quality bank, built at first use by time-scaling the X3
+// Four-tone grayscale bank, built at compile time by time-scaling the X3
 // XTH4 four-grey waveform (ported from the inx-pro downstream, which ships
 // this for its UC8279 sleep/comic images; HARDWARE-VALIDATED on an X4C).
 // Phase durations are scaled to FREEINK_UC8279X4_GRAY_SPEED percent, then
@@ -105,10 +131,12 @@ const GrayLut* selectAaLuts() {
 #ifndef FREEINK_UC8279X4_GRAY_SPEED
 #define FREEINK_UC8279X4_GRAY_SPEED 60
 #endif
-const uint8_t (*scaledQualityBank())[GRAY_LUT_LEN] {
-  static uint8_t out[5][GRAY_LUT_LEN];
-  static bool built = false;
-  if (built) return out;
+struct GrayBank {
+  uint8_t data[5][GRAY_LUT_LEN]{};
+};
+
+constexpr GrayBank makeQualityBank() {
+  GrayBank out{};
 
   constexpr uint8_t kGroups = 7;
   constexpr uint8_t kPhases = 4;
@@ -123,8 +151,10 @@ const uint8_t (*scaledQualityBank())[GRAY_LUT_LEN] {
     int n = 0;
     for (uint8_t g = 0; g < used[t]; g++)
       for (uint8_t i = 0; i < kPhases; i++) {
-        if (ph[t][g][i].rail == 1) n += ph[t][g][i].frames;
-        else if (ph[t][g][i].rail == 2) n -= ph[t][g][i].frames;
+        if (ph[t][g][i].rail == 1)
+          n += ph[t][g][i].frames;
+        else if (ph[t][g][i].rail == 2)
+          n -= ph[t][g][i].frames;
       }
     return n;
   };
@@ -189,10 +219,9 @@ const uint8_t (*scaledQualityBank())[GRAY_LUT_LEN] {
     }
   }
 
-  memset(out, 0, sizeof(out));
   for (uint8_t t = 0; t < 5; t++) {
     for (uint8_t g = 0; g < used[t]; g++) {
-      uint8_t* dst = out[t] + g * 7;
+      uint8_t* dst = out.data[t] + g * 7;
       dst[0] = 0x01;
       for (uint8_t i = 0; i < kPhases; i++)
         dst[1 + i] = static_cast<uint8_t>((ph[t][g][i].rail << 6) | (ph[t][g][i].frames & 0x3F));
@@ -201,9 +230,10 @@ const uint8_t (*scaledQualityBank())[GRAY_LUT_LEN] {
     }
   }
 
-  built = true;
   return out;
 }
+
+constexpr GrayBank kQualityBank = makeQualityBank();
 
 // Register order for the quality bank: 0x22 and 0x23 exchanged relative to
 // table order (inx-pro's empirically found assignment for this panel).
@@ -285,6 +315,13 @@ void Uc8279X4Driver::initController(EpdBus& bus) {
 }
 
 void Uc8279X4Driver::begin(EpdBus& bus) {
+  _directGrayOnPanel = false;
+  _grayImagePass = false;
+  _absoluteInput = false;
+  _directGrayPass = false;
+  _oldPlaneValid = false;
+  _needFullClear = true;
+  _redriveAfterGray = false;
   bus.reset(50);
   initController(bus);
   // Framebuffer-sized scratch for the grayscale absolute-plane fold (SPIRAM;
@@ -312,22 +349,104 @@ void Uc8279X4Driver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev
   displayFinish(bus, fb);
 }
 
+bool Uc8279X4Driver::makeWindow(Window& out, uint16_t x, uint16_t y, uint16_t w, uint16_t h) const {
+  if (BoardConfig::ACTIVE.board != BoardConfig::Board::XteinkX4Pro || _w != 800 || _h != 480 ||
+      _tresH != 600 || _cfg.gateOffset != 120 || FREEINK_UC8279X4_ROWREV || FREEINK_UC8279X4_XMIRROR ||
+      _windowDark || !w || !h || x >= _w || y >= _h || w > _w - x || h > _h - y) return false;
+  out = {static_cast<uint16_t>(x & ~7u), y, static_cast<uint16_t>((x + w - 1u) | 7u),
+         static_cast<uint16_t>(y + h - 1u)};
+  return true;
+}
+
+void Uc8279X4Driver::openWindow(EpdBus& bus, const Window& window) {
+  const uint16_t ys = window.ys + _cfg.gateOffset, ye = window.ye + _cfg.gateOffset;
+  const uint8_t ptl[] = {static_cast<uint8_t>(window.xs >> 8), static_cast<uint8_t>(window.xs),
+                         static_cast<uint8_t>(window.xe >> 8), static_cast<uint8_t>(window.xe),
+                         static_cast<uint8_t>(ys >> 8), static_cast<uint8_t>(ys),
+                         static_cast<uint8_t>(ye >> 8), static_cast<uint8_t>(ye),
+#ifdef TENOR_PRESS_PROBE
+                         static_cast<uint8_t>(uc8279X4WindowScan == 0 ? 0 : 1)};
+  Serial.printf("WINDOW_PTL %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                ptl[0], ptl[1], ptl[2], ptl[3], ptl[4], ptl[5], ptl[6], ptl[7], ptl[8]);
+#else
+                         0x01};
+#endif
+  bus.cmd(CMD_PARTIAL_IN);
+  bus.cmd(CMD_PARTIAL_WINDOW);
+  bus.data(ptl, sizeof(ptl));
+}
+
+void Uc8279X4Driver::streamWindow(EpdBus& bus, uint8_t command, const uint8_t* fb, const Window& window) {
+  const uint16_t first = window.xs / 8, count = (window.xe - window.xs + 1) / 8;
+  bus.cmd(command);
+  auto txn = bus.beginTxn();
+  for (uint16_t y = window.ys; y <= window.ye; ++y)
+    txn.writeBytes(fb + static_cast<uint32_t>(y) * _wb + first, count);
+  txn.end();
+#ifdef TENOR_PRESS_PROBE
+  traceWindowPlane(command, uint32_t(count) * (window.ye - window.ys + 1));
+#endif
+}
+
+void Uc8279X4Driver::displayWindow(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, uint16_t x, uint16_t y,
+                                   uint16_t w, uint16_t h, bool turnOff) {
+#ifdef TENOR_PRESS_PROBE
+  WindowTrace trace("BW", x, y, w, h);
+#endif
+  if (!fb) { _needFullClear = true; return; }
+  if (BoardConfig::ACTIVE.board != BoardConfig::Board::XteinkX4Pro) {
+    PanelDriver::displayWindow(bus, fb, prev, x, y, w, h, turnOff);
+    return;
+  }
+  Window window;
+  if (!makeWindow(window, x, y, w, h) || !_oldPlaneValid || _needFullClear || _windowGrayPending ||
+      _redriveAfterGray || _directGrayOnPanel || _pendingRefresh) {
+#ifdef TENOR_PRESS_PROBE
+    Serial.printf("WINDOW_FALLBACK reason=%s\n", !makeWindow(window, x, y, w, h) ? "bounds_or_inversion" :
+                  !_oldPlaneValid ? "old_plane" : _needFullClear ? "full_clear" : "gray_or_pending");
+#endif
+    display(bus, fb, prev, RefreshMode::Full, turnOff);
+    return;
+  }
+  openWindow(bus, window);
+  streamWindow(bus, CMD_DTM2, fb, window);
+  startBwRefresh(bus, true, true);
+  bus.waitRefreshComplete(" 8279x4_window");
+#ifdef TENOR_PRESS_PROBE
+  if (windowTrace) windowTrace->busyMs += millis() - windowTrace->refreshStart;
+#endif
+  streamWindow(bus, CMD_DTM1, fb, window);
+  bus.cmd(CMD_PARTIAL_OUT);
+  // The full snapshot also serves a later legacy grayscale overlay.
+  if (_grayBase && _grayBaseValid) {
+    const uint16_t count = (window.xe - window.xs + 1) / 8;
+    for (uint16_t row = window.ys; row <= window.ye; ++row) {
+      const uint32_t offset = static_cast<uint32_t>(row) * _wb + window.xs / 8;
+      memcpy(_grayBase + offset, fb + offset, count);
+    }
+  }
+  if (turnOff) {
+    bus.cmd(CMD_POWER_OFF);
+    bus.waitBusy(" 8279x4_POF");
+    _isScreenOn = false;
+  }
+}
+
 void Uc8279X4Driver::streamPlane(EpdBus& bus, uint8_t ramCmd, const uint8_t* fb, bool invert) {
   uint8_t row[128];
   const uint16_t wb = _wb <= sizeof(row) ? _wb : sizeof(row);
   bus.cmd(ramCmd);
   // The OEM driver keeps CS asserted across a plane upload. Preserve our validated
   // gate offset/orientation, but avoid a new SPI transaction for every row.
-  bus.beginTxn();
+  auto txn = bus.beginTxn();
   // Gates before the visible window (the 120-gate offset): white.
   memset(row, 0xFF, wb);
-  for (uint16_t y = 0; y < _cfg.gateOffset; y++) bus.rawWriteBytes(row, wb);
+  for (uint16_t y = 0; y < _cfg.gateOffset; y++) txn.writeBytes(row, wb);
   // Visible rows, stock convention (hardware-confirmed upright): forward order,
   // bytes as-is. The ROWREV/XMIRROR switches (row reversal / reversed byte order
   // + reversed bits) exist for future panel sub-variants whose scan differs.
   // AA planes are sent bitwise-inverted per the vendor reference.
-  static const uint8_t kBitRev[16] = {0x0, 0x8, 0x4, 0xC, 0x2, 0xA, 0x6, 0xE,
-                                      0x1, 0x9, 0x5, 0xD, 0x3, 0xB, 0x7, 0xF};
+  static const uint8_t kBitRev[16] = {0x0, 0x8, 0x4, 0xC, 0x2, 0xA, 0x6, 0xE, 0x1, 0x9, 0x5, 0xD, 0x3, 0xB, 0x7, 0xF};
   for (uint16_t n = 0; n < _h; n++) {
     const uint16_t y = FREEINK_UC8279X4_ROWREV ? static_cast<uint16_t>(_h - 1 - n) : n;
     const uint8_t* src = fb + static_cast<uint32_t>(y) * _wb;
@@ -341,12 +460,15 @@ void Uc8279X4Driver::streamPlane(EpdBus& bus, uint8_t ramCmd, const uint8_t* fb,
       }
       row[i] = invert ? static_cast<uint8_t>(~b) : b;
     }
-    bus.rawWriteBytes(row, wb);
+    txn.writeBytes(row, wb);
   }
   // Gates after the visible window: white, up to the addressed gate count.
   memset(row, 0xFF, wb);
-  for (uint16_t y = _cfg.gateOffset + _h; y < _tresH; y++) bus.rawWriteBytes(row, wb);
-  bus.endTxn();
+  for (uint16_t y = _cfg.gateOffset + _h; y < _tresH; y++) txn.writeBytes(row, wb);
+  txn.end();
+#ifdef TENOR_PRESS_PROBE
+  traceWindowPlane(ramCmd, uint32_t(_tresH) * wb);
+#endif
 }
 
 // Same geometry/mirroring as streamPlane, but each visible byte is lhs ^ rhs.
@@ -354,11 +476,10 @@ void Uc8279X4Driver::streamPlaneXor(EpdBus& bus, uint8_t ramCmd, const uint8_t* 
   uint8_t row[128];
   const uint16_t wb = _wb <= sizeof(row) ? _wb : sizeof(row);
   bus.cmd(ramCmd);
-  bus.beginTxn();
+  auto txn = bus.beginTxn();
   memset(row, 0xFF, wb);
-  for (uint16_t y = 0; y < _cfg.gateOffset; y++) bus.rawWriteBytes(row, wb);
-  static const uint8_t kBitRev[16] = {0x0, 0x8, 0x4, 0xC, 0x2, 0xA, 0x6, 0xE,
-                                      0x1, 0x9, 0x5, 0xD, 0x3, 0xB, 0x7, 0xF};
+  for (uint16_t y = 0; y < _cfg.gateOffset; y++) txn.writeBytes(row, wb);
+  static const uint8_t kBitRev[16] = {0x0, 0x8, 0x4, 0xC, 0x2, 0xA, 0x6, 0xE, 0x1, 0x9, 0x5, 0xD, 0x3, 0xB, 0x7, 0xF};
   for (uint16_t n = 0; n < _h; n++) {
     const uint16_t y = FREEINK_UC8279X4_ROWREV ? static_cast<uint16_t>(_h - 1 - n) : n;
     const uint8_t* a = lhs + static_cast<uint32_t>(y) * _wb;
@@ -373,11 +494,14 @@ void Uc8279X4Driver::streamPlaneXor(EpdBus& bus, uint8_t ramCmd, const uint8_t* 
       }
       row[i] = invert ? static_cast<uint8_t>(~b) : b;
     }
-    bus.rawWriteBytes(row, wb);
+    txn.writeBytes(row, wb);
   }
   memset(row, 0xFF, wb);
-  for (uint16_t y = _cfg.gateOffset + _h; y < _tresH; y++) bus.rawWriteBytes(row, wb);
-  bus.endTxn();
+  for (uint16_t y = _cfg.gateOffset + _h; y < _tresH; y++) txn.writeBytes(row, wb);
+  txn.end();
+#ifdef TENOR_PRESS_PROBE
+  traceWindowPlane(ramCmd, uint32_t(_tresH) * wb);
+#endif
 }
 
 void Uc8279X4Driver::powerOnIfNeeded(EpdBus& bus, const char* tag) {
@@ -388,7 +512,16 @@ void Uc8279X4Driver::powerOnIfNeeded(EpdBus& bus, const char* tag) {
 }
 
 bool Uc8279X4Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) {
+  _windowGrayPending = false;
+#if defined(FREEINK_EPD_STAGE_TRACE) && FREEINK_EPD_STAGE_TRACE
+  // Where the time before the refresh goes: the base copy, each plane, the trigger.
+  const unsigned long tS0 = millis();
+#endif
+  const bool paintDestination = _directGrayOnPanel;
+  _directGrayOnPanel = false;
+  _grayImagePass = false;
   _absoluteInput = false;
+  _directGrayPass = false;
   (void)prev;
   // Snapshot the B/W base for a grayscale overlay that may follow (the reader
   // draws this base, then folds it into the absolute AA planes). Harmless for
@@ -399,6 +532,9 @@ bool Uc8279X4Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t*
     memcpy(_grayBase, fb, _bufferSize);
     _grayBaseValid = true;
   }
+#if defined(FREEINK_EPD_STAGE_TRACE) && FREEINK_EPD_STAGE_TRACE
+  const unsigned long tS1 = millis();
+#endif
   // Same differential model as the UC8179 sibling: only an EXPLICIT Fast request
   // uses the PTIN/PTOUT DU partial (OLD plane = previous displayed frame). Full
   // AND Half both run the clearing OTP GC waveform - but they seed the OLD plane
@@ -414,7 +550,18 @@ bool Uc8279X4Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t*
   const bool scrub = (mode == RefreshMode::Half);
   const bool fast = (mode == RefreshMode::Fast) && !_needFullClear && _oldPlaneValid;
 
+  if (paintDestination) {
+    streamPlane(bus, CMD_DTM1, fb, true);
+    streamPlane(bus, CMD_DTM2, fb);
+    startBwRefresh(bus, true);
+    bus.waitRefreshComplete(" 8279x4_BW_TARGET_DRF");
+    bus.cmd(CMD_PARTIAL_OUT);
+  }
+
   streamPlane(bus, CMD_DTM2, fb);
+#if defined(FREEINK_EPD_STAGE_TRACE) && FREEINK_EPD_STAGE_TRACE
+  const unsigned long tS2 = millis();
+#endif
   if (!fast) {
     if (scrub) {
       // Half scrub: OLD = ~target -> every pixel transitions, purging idle charge.
@@ -423,6 +570,9 @@ bool Uc8279X4Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t*
       // Full flash: seed the OLD plane white across the whole 600-gate scan for
       // the absolute GC-from-white waveform.
       bus.fillPlane(CMD_DTM1, 0xFF, _tresH, _wb);
+#ifdef TENOR_PRESS_PROBE
+      traceWindowPlane(CMD_DTM1, uint32_t(_tresH) * _wb);
+#endif
     }
   } else if (_redriveAfterGray) {
     // Re-drive every pixel once after grayscale so the B/W transition scrubs
@@ -432,7 +582,22 @@ bool Uc8279X4Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t*
   // Consumed: the white-seed (!fast) or the re-drive above already scrubbed any
   // post-AA gray residue for this frame.
   _redriveAfterGray = false;
+#if defined(FREEINK_EPD_STAGE_TRACE) && FREEINK_EPD_STAGE_TRACE
+  const unsigned long tS3 = millis();
+#endif
 
+  startBwRefresh(bus, fast);
+#if defined(FREEINK_EPD_STAGE_TRACE) && FREEINK_EPD_STAGE_TRACE
+  Serial.printf("[%lu] [EPD] X4_START mode=%s copy=%lu dtm2=%lu dtm1=%lu arm=%lu\n", millis(),
+                fast ? "fast" : (scrub ? "half" : "full"), tS1 - tS0, tS2 - tS1, tS3 - tS2, millis() - tS3);
+#endif
+  _pendingPartial = fast;
+  _pendingTurnOff = turnOff;
+  _pendingRefresh = true;
+  return true;
+}
+
+void Uc8279X4Driver::startBwRefresh(EpdBus& bus, bool fast, bool windowOpen) {
   // Built-in refresh setup, byte-for-byte the stock FW trigger order (RE of
   // Factory.bin FUN_4214d050 partial / FUN_4214cfe8 full): CDI first - stock
   // writes the 1-byte CDI on EVERY refresh, 0x97 full / 0xD7 partial - then
@@ -453,7 +618,7 @@ bool Uc8279X4Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t*
 
   powerOnIfNeeded(bus, " 8279x4_PON");
 
-  if (fast) {
+  if (fast && !windowOpen) {
     // Stock NEVER issues PTIN without a PTL (0x90) window - with PTL unset the
     // DU scans but develops nothing (first field unit: 443 ms DRF, no image).
     // Full-screen window; gate coords carry the 120-gate visible offset.
@@ -475,6 +640,9 @@ bool Uc8279X4Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t*
   bus.cmd(CMD_PANEL_SETTING);
   bus.data(static_cast<uint8_t>(_cfg.psr0 & 0xDF));  // REG cleared -> OTP (0x13)
   bus.data(_cfg.psr1);
+#ifdef TENOR_PRESS_PROBE
+  if (windowTrace) { ++windowTrace->drf; windowTrace->refreshStart = millis(); }
+#endif
   bus.cmd(CMD_DISPLAY_REFRESH);
   // Confirm the waveform started (BUSY dropped) before returning, so
   // displayFinish() only rides out the completion edge.
@@ -483,10 +651,6 @@ bool Uc8279X4Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t*
     const unsigned long t0 = millis();
     while (digitalRead(busyPin) == HIGH && millis() - t0 < 50) delay(1);
   }
-  _pendingPartial = fast;
-  _pendingTurnOff = turnOff;
-  _pendingRefresh = true;
-  return true;
 }
 
 void Uc8279X4Driver::displayFinish(EpdBus& bus, const uint8_t* fb) {
@@ -494,11 +658,20 @@ void Uc8279X4Driver::displayFinish(EpdBus& bus, const uint8_t* fb) {
   _pendingRefresh = false;
 
   bus.waitRefreshComplete(" 8279x4_DRF");
+#ifdef TENOR_PRESS_PROBE
+  if (windowTrace) windowTrace->busyMs += millis() - windowTrace->refreshStart;
+#endif
+#if defined(FREEINK_EPD_STAGE_TRACE) && FREEINK_EPD_STAGE_TRACE
+  const unsigned long tF0 = millis();
+#endif
   if (_pendingPartial) bus.cmd(CMD_PARTIAL_OUT);
 
   // Sync the OLD plane (0x10) with the just-displayed frame so the NEXT partial
   // diffs against it (same ghosting management as the UC8179 sibling).
   streamPlane(bus, CMD_DTM1, fb);
+#if defined(FREEINK_EPD_STAGE_TRACE) && FREEINK_EPD_STAGE_TRACE
+  Serial.printf("[%lu] [EPD] X4_FINISH resync=%lu\n", millis(), millis() - tF0);
+#endif
   _oldPlaneValid = true;
   _needFullClear = false;
 
@@ -510,7 +683,9 @@ void Uc8279X4Driver::displayFinish(EpdBus& bus, const uint8_t* fb) {
 }
 
 void Uc8279X4Driver::requestResync(uint8_t settlePasses) {
+  _grayImagePass = false;
   _absoluteInput = false;
+  _directGrayPass = false;
   (void)settlePasses;
   _needFullClear = true;
 }
@@ -518,7 +693,10 @@ void Uc8279X4Driver::requestResync(uint8_t settlePasses) {
 void Uc8279X4Driver::skipInitialResync() { _needFullClear = false; }
 
 void Uc8279X4Driver::deepSleep(EpdBus& bus) {
+  _directGrayOnPanel = false;
+  _grayImagePass = false;
   _absoluteInput = false;
+  _directGrayPass = false;
   if (_isScreenOn) {
     bus.cmd(CMD_POWER_OFF);
     bus.waitBusy(" 8279x4 power-down");
@@ -534,13 +712,43 @@ void Uc8279X4Driver::deepSleep(EpdBus& bus) {
 // black=(0,0) and white=(1,1) are distinct buckets (the earlier raw-delta path
 // conflated them → white-text ghosting). plane0/LSB -> DTM1 (0x10),
 // plane1/MSB -> DTM2 (0x13).
-void Uc8279X4Driver::beginGrayscale(EpdBus& bus, const uint8_t* fb, GrayscaleMode mode, RefreshMode fallback, bool turnOff) {
+GrayscaleCapabilities Uc8279X4Driver::grayscaleCapabilities(GrayscaleMode mode) const {
+  // LUT_VER 0x67: stock's panel LUT registry (X4 Pro 260917 build) recognizes
+  // the id but carries no external-LUT tables for it and excludes it from the
+  // ZHX fallback - that panel refreshes from OTP only, with no grayscale path.
+  // Report unsupported so callers render B/W instead of driving it with
+  // another vendor's waveform.
+  if (BoardConfig::ACTIVE.displayControllerVariant == 0x67) return {};
+  if (mode == GrayscaleMode::Absolute || mode == GrayscaleMode::Direct)
+    return {GrayscaleEncoding::AbsolutePlanes,
+            mode == GrayscaleMode::Direct ? GrayscaleBase::Combined : GrayscaleBase::Separate, false, false, false};
+  if (mode != GrayscaleMode::Overlay) return {};
+  return {GrayscaleEncoding::OverlayMasks, GrayscaleBase::Separate, false, false, false};
+}
+
+void Uc8279X4Driver::beginGrayscale(EpdBus& bus, const uint8_t* fb, GrayscaleMode mode, RefreshMode fallback,
+                                    bool turnOff) {
+  _grayImagePass = false;
   _absoluteInput = false;
+  _directGrayPass = false;
+  if (mode == GrayscaleMode::Direct) {
+    _windowGrayPending = true;
+    _absoluteInput = true;
+    _directGrayPass = true;
+    _grayBaseValid = false;
+    _absoluteGrayPlanes = false;
+    _oldPlaneValid = false;
+    _needFullClear = true;
+    _redriveAfterGray = false;
+    return;
+  }
   displayGrayscaleBase(bus, fb, fallback, turnOff);
   _absoluteInput = mode == GrayscaleMode::Absolute;
+  _windowGrayPending = true;
 }
 
 void Uc8279X4Driver::copyGrayscaleLsb(EpdBus& bus, const uint8_t* lsb) {
+  _windowGrayPending = true;
   if (!lsb) return;
   if (_absoluteInput) {
     bus.waitBusy(" absolute plane");
@@ -597,7 +805,8 @@ void Uc8279X4Driver::copyGrayscaleMsb(EpdBus& bus, const uint8_t* msb) {
 
 void Uc8279X4Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, const unsigned char* lut,
                                  bool factoryMode) {
-  (void)lut;  // waveform is a built-in bank (scaled quality or stock xtfAa)
+  _windowGrayPending = false;
+  (void)lut;
 
   // Vendor AA sequence: PSR (REG=1) -> [planes already in RAM via
   // copyGrayscale*] -> 5x49 LUTs -> CDI (constant 0x97) -> PON -> PSR rewrite ->
@@ -605,22 +814,17 @@ void Uc8279X4Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, c
   bus.cmd(CMD_PANEL_SETTING);
   bus.data(_cfg.psr0);  // 0x33: REG=1, external LUT
   bus.data(_cfg.psr1);
-  // Bank selection: glyph anti-aliasing keeps the stock three-tone xtfAa set
-  // (one mid grey is the whole job there; a longer four-grey waveform on every
-  // book page reads as constant heavy refreshes). A pass whose grey-mask
-  // coverage crossed the image threshold (see copyGrayscaleMsb), or an
-  // explicit factoryMode request, runs the scaled four-tone quality bank.
-  if (factoryMode || _grayImagePass) {
-    const uint8_t(*bank)[GRAY_LUT_LEN] = scaledQualityBank();
+  // Complete image planes need four tones; sparse overlay AA keeps the short stock bank.
+  if (_directGrayPass || _absoluteInput || factoryMode || _grayImagePass) {
     for (int i = 0; i < 5; i++) {
       bus.cmd(kQualityLutReg[i]);
-      bus.data(bank[i], GRAY_LUT_LEN);
+      bus.data(kQualityBank.data[i], GRAY_LUT_LEN);
     }
   } else {
-    const GrayLut* luts = selectAaLuts();
     for (int i = 0; i < 5; i++) {
-      bus.cmd(luts[i].cmd);
-      bus.data(luts[i].data, GRAY_LUT_LEN);
+      const auto& lut = selectAaLuts()[i];
+      bus.cmd(lut.cmd);
+      bus.data(lut.data, GRAY_LUT_LEN);
     }
   }
   _grayImagePass = false;
@@ -635,8 +839,14 @@ void Uc8279X4Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, c
   bus.data(_cfg.psr0);
   bus.data(_cfg.psr1);
 
+#ifdef TENOR_PRESS_PROBE
+  if (windowTrace) { ++windowTrace->drf; windowTrace->refreshStart = millis(); }
+#endif
   bus.cmd(CMD_DISPLAY_REFRESH);
-  bus.waitBusy(" 8279x4_gray");
+  bus.waitBusy((_directGrayPass ? " 8279x4_DIRECT_GRAY_DRF" : " 8279x4_gray"));
+#ifdef TENOR_PRESS_PROBE
+  if (windowTrace) windowTrace->busyMs += millis() - windowTrace->refreshStart;
+#endif
   // Vendor production behavior: the UC8279 AA path leaves analog power enabled
   // between page refreshes (the UC8179 sibling does the same - its gray_aa sends
   // no POF). Honor only an explicit turnOff.
@@ -665,8 +875,12 @@ void Uc8279X4Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, c
   // flag the next B/W page to re-drive every pixel to its target (see
   // displayStart), scrubbing residue with a cheap DU - an explicit Half GC
   // remains the strong purge.
-  _redriveAfterGray = true;
+  _directGrayOnPanel = _directGrayPass;
+  _redriveAfterGray = !_directGrayPass;
+  if (_directGrayPass) _needFullClear = true;
+  _grayImagePass = false;
   _absoluteInput = false;
+  _directGrayPass = false;
 }
 
 void Uc8279X4Driver::displayGrayscaleBase(EpdBus& bus, const uint8_t* fb, RefreshMode fallback, bool turnOff) {
@@ -752,13 +966,19 @@ void Uc8279X4Driver::runGrayscalePrecondition(EpdBus& bus) {
   }
 
   powerOnIfNeeded(bus, " 8279x4_gray_pre_PON");
+#ifdef TENOR_PRESS_PROBE
+  if (windowTrace) { ++windowTrace->drf; windowTrace->refreshStart = millis(); }
+#endif
   bus.cmd(CMD_DISPLAY_REFRESH);
   bus.waitBusy(" 8279x4_gray_pre_DRF");
   bus.cmd(CMD_PARTIAL_OUT);
 }
 
 void Uc8279X4Driver::cleanupGrayscaleBuffers(EpdBus& bus, const uint8_t* bw) {
+  _windowGrayPending = false;
+  _grayImagePass = false;
   _absoluteInput = false;
+  _directGrayPass = false;
   _grayBaseValid = false;
   _absoluteGrayPlanes = false;
   if (!bw) {
