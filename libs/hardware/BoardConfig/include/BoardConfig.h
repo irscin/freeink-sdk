@@ -1755,8 +1755,11 @@ constexpr BoardProfile METALIO_EINK4 = {
 //   * Frontlight - it's a 2-channel warm/cool I2C LED driver @0x38 (not PWM, not
 //     the LM3630A the I2cFrontlight backend supports) → NO_FRONTLIGHT until a
 //     driver is added.
-//   * Battery - ADC on GPIO1 (x2 divider) plus an SGM41562 charger @0x03 on the
+//   * Battery - ADC on GPIO1 (x2 divider) plus an SGM41562 charger @0x49 on the
 //     shared I2C bus for charge state / USB power-good / ship mode (build 2912).
+//     Hardware-confirmed: nothing answers at 0x03 (the SGM41562 datasheet default);
+//     0x49 does, and its REG08 follows the cable (0x7a charged/input present,
+//     0x60 unplugged, 0x72 fast charge on replug).
 //   * Slide switch - GPIO6, INPUT_PULLUP, "on" = LOW (switch down), 5 ms debounce
 //     in stock (build 2912).
 //   * Orientation - panel is 800x480 native, device is mounted portrait; the
@@ -1800,8 +1803,8 @@ constexpr BoardProfile PICCO = {
     NO_FLIP,  // portrait rotation is app-side; mount transform pending validation
     // SDMMC 4-bit: CLK41 CMD42 D0=40 D1=39 D2=44 D3=43 (card-detect CD=38 is board-support).
     {41, 42, 40, 39, 44, 43, 4},
-    // ADC battery (no fuel gauge) + SGM41562 charger @0x03 on the shared I2C bus.
-    {7, 8, 400000, 0, 0x03, 0, GaugeType::Bq27220, 0, ChargerType::Sgm41562},
+    // ADC battery (no fuel gauge) + SGM41562 charger @0x49 on the shared I2C bus.
+    {7, 8, 400000, 0, 0x49, 0, GaugeType::Bq27220, 0, ChargerType::Sgm41562},
     NO_MIC,
     // Shared I2C bus SDA7/SCL8 @400k (same bus as touch 0x24 + frontlight 0x38):
     // BM8563/PCF8563-class RTC @0x51 and a QMI8658 6-axis IMU @0x6A. RE-confirmed in

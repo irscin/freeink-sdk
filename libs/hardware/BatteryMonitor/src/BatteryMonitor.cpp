@@ -96,7 +96,7 @@ bool i2cAcks(uint8_t addr) {
 
 // The board's charger IC address, or 0 when the chip does not answer on the bus. The first call checks
 // it is there (three tries): a board entry can name a charger the hardware does not have where it says
-// (the Onyx Picco's SGM41562 @0x03 never answers), and reading an absent chip on every loop pass floods
+// (a wrong or unfitted address), and reading an absent chip on every loop pass floods
 // the log with bus errors and costs a failed transfer each time.
 uint8_t chargerAddress() {
   static int8_t present = -1;  // -1 unchecked, 0 absent, 1 present
