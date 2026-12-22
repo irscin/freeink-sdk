@@ -28,6 +28,9 @@ namespace freeink {
 
 class SecureClient : public Client {
  public:
+  // lwIP resends a lost SYN after 3 s, then 6 s later: 3 s gave up on the
+  // first dropped packet (common on the Picco's Wi-Fi). 10 s rides out two.
+  static constexpr uint32_t DEFAULT_CONNECT_TIMEOUT_MS = 10000;
   SecureClient() = default;
   ~SecureClient() override;
 
@@ -67,7 +70,7 @@ class SecureClient : public Client {
   void* _ctx = nullptr;  // WOLFSSL_CTX*
   bool _connected = false;
   std::function<bool()> _shouldAbort;
-  uint32_t _connectTimeoutMs = 3000;
+  uint32_t _connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS;
   int _lastFailureError = 0;
   int _lastFailureAlert = -1;
   int _lastFailureAlertLevel = -1;

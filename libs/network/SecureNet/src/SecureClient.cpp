@@ -1,4 +1,5 @@
 #include "SecureClient.h"
+#include <WiFi.h>
 
 // wolfSSL is only pulled in when explicitly enabled. This keeps the default SDK
 // build free of the wolfSSL dependency while leaving a single, well-defined
@@ -113,7 +114,14 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, bool tls12O
   _transport.setConnectionTimeout(_connectTimeoutMs < timeoutMs ? _connectTimeoutMs : timeoutMs);
   if (!_transport.connect(host, port)) {
     // Changing the ClientHello cannot fix a failure before TLS starts.
-    if (Serial) Serial.printf("[SecureClient] TCP connect failed (%s): %s:%u\n", label, host, port);
+    if (Serial) {
+      // Name lookup and connect fail alike above; say which, and through which DNS server.
+      IPAddress resolved;
+      const bool found = WiFi.hostByName(host, resolved) == 1;
+      Serial.printf("[SecureClient] TCP connect failed (%s): %s:%u dns=%s ip=%s local=%s dns_server=%s\n", label, host,
+                    port, found ? "ok" : "FAILED", found ? resolved.toString().c_str() : "-",
+                    WiFi.localIP().toString().c_str(), WiFi.dnsIP().toString().c_str());
+    }
     return 0;
   }
   if (_shouldAbort && _shouldAbort()) {

@@ -477,7 +477,7 @@ class SecureHttpClient {
         _secure.setCACert(_rootCA);
       }
       _secure.setTimeout(_timeoutMs);
-      _secure.setConnectionTimeout(std::min(_timeoutMs, uint32_t{3000}));
+      _secure.setConnectionTimeout(std::min(_timeoutMs, SecureClient::DEFAULT_CONNECT_TIMEOUT_MS));
       // The callback reference belongs to this synchronous request. Clear the
       // stored wrapper before returning, including failed handshakes.
       _secure.setAbortCallback([this, &shouldAbort] { return isAborted(shouldAbort); });
@@ -488,7 +488,7 @@ class SecureHttpClient {
       _connHttps = true;
     } else {
       _plain.setTimeout(_timeoutMs);
-      _plain.setConnectionTimeout(std::min(_timeoutMs, uint32_t{3000}));
+      _plain.setConnectionTimeout(std::min(_timeoutMs, SecureClient::DEFAULT_CONNECT_TIMEOUT_MS));
       if (!_plain.connect(_host.c_str(), _port)) return false;
       _conn = &_plain;
       _connHttps = false;
